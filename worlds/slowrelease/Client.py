@@ -7,15 +7,20 @@ import random
 tracker_loaded = True
 from worlds.tracker import DeferredEntranceMode
 from worlds.tracker.TrackerClient import TrackerGameContext, TrackerCommandProcessor
+from Utils import persistent_load, persistent_store
+from . import SlowReleaseWorld
 
 class SlowReleaseCommandProcessor(TrackerCommandProcessor):
     def _cmd_time(self, time_min=None, time_max=None):
         """If no arguments are provided, show the time per check. Else, set the time per check. Value in seconds. If two numbers are provided, then set a range to be randomly decided per check."""
         self.ctx.set_time(time_min, time_max)
+        if time_min:
+            self.ctx.save_config()
     def _cmd_region_mode(self):
         """Toggle Region mode (i.e. make the slow release client act more like a player by handling one region of the world at a time.)"""
         self.ctx.region_mode = not self.ctx.region_mode
         logger.info(f"Set region mode to {self.ctx.region_mode}")
+        self.ctx.save_config()
 
 class SlowReleaseContext(TrackerGameContext):
     time_per_min = 10
@@ -26,6 +31,23 @@ class SlowReleaseContext(TrackerGameContext):
     region_mode = True
     command_processor = SlowReleaseCommandProcessor
     autoplayer_task = None
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.load_config()
+    def load_config(self):
+        if SlowReleaseWorld.settings["save_settings"]:
+            data = persistent_load().get("slow_release", {})
+            self.time_per_min = data.get("time_per_min", self.time_per_min)
+            self.time_per_max = data.get("time_per_max", self.time_per_max)
+            self.region_mode = data.get("region_mode", self.region_mode)
+            if self.time_per_min > self.time_per_max:
+                self.time_per_min, self.time_per_max = self.time_per_max, self.time_per_min
+                self.save_config()
+    def save_config(self):
+        if SlowReleaseWorld.settings["save_settings"]:
+            persistent_store("slow_release", "time_per_min", self.time_per_min)
+            persistent_store("slow_release", "time_per_max", self.time_per_max)
+            persistent_store("slow_release", "region_mode", self.region_mode)
     def autoplayer_log(self, message):
         logger.info(message)
     def set_time(self, time_min=None, time_max=None):
@@ -113,8 +135,9 @@ def launch(*args):
         ctx = SlowReleaseContext(args.connect, args.password)
         ctx.auth = args.name
         ctx.server_task = asyncio.create_task(server_loop(ctx), name="server loop")
-        ctx.set_time(args.time, args.time_max)
-
+        
+        if args.time:
+            ctx.set_time(args.time, args.time_max)
         if tracker_loaded:
             ctx.tracker_core.enforce_deferred_connections = DeferredEntranceMode.disabled
             ctx.run_generator()
@@ -129,23 +152,25 @@ def launch(*args):
 
     parser = get_base_parser(description="Slow Release Archipelago Client, for text interfacing.")
     parser.add_argument('--name', default=None, help="Slot Name to connect as.")
-    parser.add_argument('--time', type=float, default=10.0, help="Minimum time per check in seconds. If maximum is not specified, defaults to this.")
-    parser.add_argument('--time_max', type=float, default=None, help="Maximum time per check.")
+    parser.add_argument('--time', type=float, metavar="SECONDS", default=None, help="Minimum time per check. If maximum is not specified, default to this.")
+    parser.add_argument('--time_max', type=float, metavar="SECONDS", default=None, help="Maximum time per check.")
     parser.add_argument("url", nargs="?", help="Archipelago connection url")
     args = parser.parse_args(args)
 
     # handle if text client is launched using the "archipelago://name:pass@host:port" url from webhost
     if args.url:
-        import urllib
-        url = urllib.parse.urlparse(args.url)
-        if url.scheme == "archipelago":
-            args.connect = url.netloc
-            if url.username:
-                args.name = urllib.parse.unquote(url.username)
-            if url.password:
-                args.password = urllib.parse.unquote(url.password)
-        else:
-            parser.error(f"bad url, found {args.url}, expected url in form of archipelago://archipelago.gg:38281")
+        import urllib.parse as parse
+        url = parse.urlparse(args.url)
+
+        # Pass a url scheme if one doesn't exist or the url didn't parse correctly.
+        if not url.scheme or not url.netloc:
+            url = parse.urlparse(f"archipelago://{args.url}")
+
+        args.connect = url.netloc
+        if url.username:
+            args.name = parse.unquote(url.username)
+        if url.password:
+            args.password = parse.unquote(url.password)
 
     # use colorama to display colored text highlighting on windows
     colorama.init()
